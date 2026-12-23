@@ -82,7 +82,7 @@ interface RecipeDefinition {
   createInstance(
     params: Record<string, unknown>,
     ctx: RecipeContext,
-  ): { stop(): void; onAction?(action: string, payload?: Record<string, unknown>): void };
+  ): { stop(reason?: "restart" | "disable" | "delete" | "shutdown"): void; onAction?(action: string, payload?: Record<string, unknown>): void };
 }
 
 // ============================================================
@@ -298,6 +298,10 @@ export function createRecipe(): RecipeDefinition {
       let failsafeTimer: ReturnType<typeof setTimeout> | null = null;
       let nightCheckTimer: ReturnType<typeof setInterval> | null = null;
       let stateGraceUntil = 0;
+      // Set when the max-comfort failsafe forced eco: a PIR stuck on keeps
+      // every zone event saying "motion", so comfort stays refused until the
+      // zone has reported no motion (or somebody uses the relay by hand).
+      let failsafeLatched = false;
       const unsubs: (() => void)[] = [];
 
       // Reset persisted state
@@ -394,6 +398,7 @@ export function createRecipe(): RecipeDefinition {
           ctx.state.delete("failsafeExpiresAt");
           cancelEcoTimer();
           clearTimerState();
+          failsafeLatched = true;
           setEco(
             `Failsafe: forced eco after ${ctx.helpers.formatDuration(maxOnDurationMs)} max comfort duration`,
           );
@@ -454,6 +459,7 @@ export function createRecipe(): RecipeDefinition {
       // ── Event handlers ─────────────────────────────────────
 
       function onZoneChanged(motion: boolean): void {
+        if (!motion) failsafeLatched = false;
         // Override mode: recipe is suspended, only track room vacancy
         if (overrideMode) {
           if (motion) {
@@ -479,6 +485,7 @@ export function createRecipe(): RecipeDefinition {
         }
 
         if (motion) {
+          if (failsafeLatched) return; // stuck PIR: wait for a motion-free report
           cancelEcoTimer();
           clearTimerState();
           if (currentMode === "eco") {
@@ -526,7 +533,7 @@ export function createRecipe(): RecipeDefinition {
 
         // Leaving night window -> resume based on motion
         if (!inNight && currentMode === "eco") {
-          if (hasMotion()) {
+          if (hasMotion() && !failsafeLatched) {
             setComfort("Night window ended — motion present");
           }
         }
@@ -577,7 +584,27 @@ export function createRecipe(): RecipeDefinition {
       // ── Return instance ────────────────────────────────────
 
       return {
-        stop() {
+        stop(reason?: "restart" | "disable" | "delete" | "shutdown") {
+          // Nobody will send the eco order once the recipe is gone: do not
+          // leave a room it put in comfort. A restart/shutdown/older core
+          // keeps today's behaviour (the next start syncs).
+          if (
+            (reason === "disable" || reason === "delete") &&
+            currentMode === "comfort" &&
+            !overrideMode
+          ) {
+            for (const heaterId of heaterIds) {
+              ctx
+                .dispatchOrder(heaterId, "state", resolveEnumValue(heaterId, "on"))
+                .then((r) => {
+                  if (!r.success) ctx.log(`Heater ${heaterId} eco FAILED: ${r.error}`, "error");
+                })
+                .catch((err) =>
+                  ctx.log(`Error setting heater to eco on stop: ${String(err)}`, "error"),
+                );
+            }
+            ctx.log("Recipe stopped — heaters set to eco");
+          }
           cancelEcoTimer();
           cancelFailsafeTimer();
           if (nightCheckTimer) {
